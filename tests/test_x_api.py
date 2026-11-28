@@ -953,7 +953,8 @@ def test_http_seam_redacts_bare_bearer_without_any_config(tmp_path, monkeypatch)
 class TestXurlFixedStrings:
     def _run(self, returncode, stderr="", stdout=""):
         completed = mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
-        with mock.patch("subprocess.run", return_value=completed):
+        with mock.patch.object(xurl_x, "find_executable", return_value="/usr/bin/xurl"), \
+             mock.patch("subprocess.run", return_value=completed):
             return xurl_x.search_x("test")
 
     def test_rate_limited_stderr_with_token_maps_to_fixed_string(self):

@@ -1,8 +1,9 @@
 """GitHub Issues/PRs search via the public GitHub Search API.
 
-Uses api.github.com/search/issues for issue/PR discovery and
-per-item comment enrichment. Auth via GITHUB_TOKEN env var or
-`gh auth token` subprocess fallback.
+Uses api.github.com/search/issues for issue/PR discovery and per-item comment
+enrichment. Search and repository metadata can use GITHUB_TOKEN or
+`gh auth token` for higher limits. Comments, READMEs, and releases use the
+anonymous REST tier because those responses do not certify repository visibility.
 """
 
 import json
@@ -11,17 +12,20 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as futures_wait
+from http.client import HTTPException
+from typing import Any, Callable, Dict, List, Optional
 
 from . import dates, env, http, log, schema
 from .query import extract_core_subject
 from .relevance import token_overlap_relevance
 
 SEARCH_URL = "https://api.github.com/search/issues"
+_REPO_SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 DEPTH_LIMITS = {
     "quick": 15,
@@ -69,10 +73,7 @@ def _resolve_token(token: Optional[str] = None) -> Optional[str]:
 def resolve_token(token: Optional[str] = None) -> Optional[str]:
     """Public alias for ``_resolve_token``.
 
-    The pipeline calls this once before ``search_github`` and
-    ``enrich_with_comments`` so the ``gh auth token`` subprocess fallback
-    only fires once per query when ``GITHUB_TOKEN`` is unset, instead of
-    twice (once per call site).
+    The pipeline uses this to select the authenticated search tier.
     """
     return _resolve_token(token)
 
@@ -80,7 +81,7 @@ def resolve_token(token: Optional[str] = None) -> Optional[str]:
 def _fetch_json(
     url: str,
     token: Optional[str] = None,
-    timeout: int = 15,
+    timeout: float = 15,
     failure_out: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Fetch JSON from GitHub API. Returns None on failure.
@@ -117,11 +118,11 @@ def _fetch_json(
         _log(f"HTTP {e.code}: {e.reason}")
         _note(f"HTTP {e.code}: {e.reason}")
         return None
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+    except (urllib.error.URLError, OSError, TimeoutError, HTTPException) as e:
         _log(f"Network error: {e}")
         _note(f"network error: {e}")
         return None
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         _log(f"JSON decode error: {e}")
         _note(f"invalid JSON: {e}")
         return None
@@ -166,6 +167,27 @@ def _compute_relevance(
     return round(relevance, 2)
 
 
+# Issue search matches body text, so an off-topic query still returns a full
+# page: keyword-stuffed spam issues and passing mentions in unrelated repos.
+# Their search rank is as good as a real hit's, so the blended score above
+# cannot separate them. A keyword result is kept only when its title names the
+# topic or its repo is named for it. 0.25 sits just above the 0.24 cap that
+# token_overlap_relevance gives a match on generic words alone.
+TOPICAL_FLOOR = 0.25
+
+
+def _clears_topical_floor(topic: str, title: str, repo: str) -> bool:
+    """True when a keyword-search result is about ``topic``.
+
+    Rank and engagement play no part. Person and project modes never call this.
+    """
+    repo_words = re.sub(r"[/_.\-]+", " ", repo)
+    return max(
+        token_overlap_relevance(topic, title),
+        token_overlap_relevance(topic, repo_words),
+    ) >= TOPICAL_FLOOR
+
+
 # GitHub search qualifiers the planner sometimes writes straight into the topic
 # string (e.g. "open source AI stars:>1000 created:>2025-03-20"). They must not
 # reach the query builder in `search_github`: it appends its own
@@ -181,34 +203,77 @@ def _compute_relevance(
 # a missing closer ("(created:>2025-03-20") is still stripped rather than
 # leaking into the query; qualifier-only wrapper residue is discarded below.
 QUALIFIER_KEYS = frozenset({
-    "archived", "assignee", "author", "base", "closed", "comments", "commenter",
-    "created", "fork", "forks", "head", "in", "interactions", "involves", "is",
-    "label", "language", "license", "linked", "mentions", "merged", "milestone",
-    "no", "org", "project", "pushed", "reactions", "repo", "review",
-    "review-requested", "reviewed-by", "size", "sort", "stars", "state", "team",
-    "topic", "topics", "type", "updated", "user",
+    "answered", "archived", "assignee", "author", "base", "category", "closed",
+    "comments", "commenter", "created", "draft", "fork", "forks", "head", "in",
+    "interactions", "involves", "is", "label", "language", "license", "linked",
+    "mentions", "merged", "milestone", "no", "org", "owner", "parent-issue",
+    "project", "pushed", "reactions", "reason", "repo", "review",
+    "review-requested", "reviewed-by", "sha", "size", "sort", "stars", "state",
+    "status", "sub-issue", "team", "topic", "topics", "type", "updated", "user",
+    "visibility",
 })
 
-_QUALIFIER_KEYS_ALT = "|".join(sorted(QUALIFIER_KEYS))
+_QUALIFIER_KEYS_ALT = "|".join(sorted(QUALIFIER_KEYS, key=lambda k: (-len(k), k)))
 
 _QUALIFIER_RE = re.compile(
-    r"(?:(?<=[\s,;(\[\"'])|^)(?:" + _QUALIFIER_KEYS_ALT + r"):(?:[<>]=?)?(?:\"[^\"]*\"|[^\s,;()\[\]]+)[,;]?",
+    r"(?:(?<=[\s,;(\)\[\]\"'])|^)[-+]*?(?:"
+    + _QUALIFIER_KEYS_ALT
+    + r"):(?:[<>]=?)?(?:\([^)]*\)|\"[^\"]*\"|\([^\s,;()\[\]]+|[^\s,;()\[\]]+)[,;]?",
     re.IGNORECASE,
 )
 
 # A qualifier fully wrapped in a single pair of parens/brackets/quotes. The
 # wrapper pair is consumed with the qualifier, so stripping leaves no residue.
+# Optional leading +/- negation before the wrapper (e.g. `-(is:public)`,
+# `-"is:public"`) is consumed when bounded by whitespace/punctuation.
 # An unbalanced quote (e.g. `label:"bug`) is not a wrapper shape and is left
 # to _QUALIFIER_RE, which strips the qualifier as before.
 _WRAPPED_QUALIFIER_RE = re.compile(
-    r"[\(\[\"'](?:" + _QUALIFIER_KEYS_ALT + r"):(?:[<>]=?)?(?:\"[^\"]*\"|[^\s,;()\[\]]+)[\)\]\"']",
+    r"(?:(?:(?<=[\s,;(\)\[\]\"'])|^)[-+]+)?[\(\[\"'][-+]*(?:"
+    + _QUALIFIER_KEYS_ALT
+    + r"):(?:[<>]=?)?(?:\([^)]*\)|\"[^\"]*\"|[^\s,;()\[\]\"']+)[\)\]\"']",
     re.IGNORECASE,
 )
 
-# Empty wrapper pairs left behind when a nested wrapper collapses (e.g. the
-# `()` from "((created:>2025-03-20))"). Removed to fixpoint; a pair enclosing
-# real text stays.
-_EMPTY_WRAPPER_RE = re.compile(r"\(\s*\)|\[\s*\]|\"\s*\"|'\s*'")
+_ESCAPED_QUOTE_RE = re.compile(r'(?<!\\)\\+(?=")')
+_BRACKET_OPEN_FOR_CLOSE = {")": "(", "]": "["}
+
+
+def _collapse_empty_wrappers(text: str) -> str:
+    """Collapse nested empty (), [], "", '' pairs (ignoring inner whitespace) in O(N)."""
+    out: list[str] = []
+    non_ws_indices: list[int] = []
+    in_dquote = False
+    in_squote = False
+    for ch in text:
+        bracket_opener = _BRACKET_OPEN_FOR_CLOSE.get(ch)
+        if bracket_opener is not None:
+            if non_ws_indices and out[non_ws_indices[-1]] == bracket_opener:
+                open_idx = non_ws_indices.pop()
+                del out[open_idx:]
+                continue
+        elif ch == '"':
+            if in_dquote:
+                in_dquote = False
+                if non_ws_indices and out[non_ws_indices[-1]] == '"':
+                    open_idx = non_ws_indices.pop()
+                    del out[open_idx:]
+                    continue
+            else:
+                in_dquote = True
+        elif ch == "'":
+            if in_squote:
+                in_squote = False
+                if non_ws_indices and out[non_ws_indices[-1]] == "'":
+                    open_idx = non_ws_indices.pop()
+                    del out[open_idx:]
+                    continue
+            else:
+                in_squote = True
+        if not ch.isspace():
+            non_ws_indices.append(len(out))
+        out.append(ch)
+    return "".join(out)
 
 
 def strip_search_qualifiers(text: str) -> str:
@@ -218,18 +283,38 @@ def strip_search_qualifiers(text: str) -> str:
     but qualifiers; callers must handle that rather than searching on an empty
     term, which would match the entire site.
     """
-    stripped = _WRAPPED_QUALIFIER_RE.sub(" ", text)
-    stripped = _QUALIFIER_RE.sub(" ", stripped)
+    stripped = _ESCAPED_QUOTE_RE.sub("", text)
+    had_qualifier = False
+
+    def _strip_to_fixpoint(value: str) -> tuple[str, bool]:
+        changed_qualifier = False
+        cur = _collapse_empty_wrappers(value)
+        while True:
+            after_wrap = _WRAPPED_QUALIFIER_RE.sub(" ", cur)
+            after_plain = _QUALIFIER_RE.sub(" ", after_wrap)
+            if after_plain != cur:
+                changed_qualifier = True
+            cleaned = _collapse_empty_wrappers(after_plain)
+            if cleaned == cur:
+                return cur, changed_qualifier
+            cur = cleaned
+
+    stripped, found = _strip_to_fixpoint(stripped)
+    had_qualifier = had_qualifier or found
+
+    # Drop an unmatched trailing double quote so an unclosed phrase in `core`
+    # cannot swallow engine-added qualifiers (`created:...`, `is:issue`).
+    if stripped.count('"') % 2 == 1:
+        idx = stripped.rfind('"')
+        stripped = stripped[:idx] + stripped[idx + 1:]
+        stripped, found = _strip_to_fixpoint(stripped)
+        had_qualifier = had_qualifier or found
+
     # Malformed/nested wrappers can leave only punctuation after a qualifier
     # is removed (#969). There is no subject to search in that case. Keep
     # wrappers around actual topic text, including unbalanced ones like "ai (foo".
-    if stripped != text and re.fullmatch(r"[\s()\[\]\"']*", stripped):
+    if had_qualifier and re.fullmatch(r"[\s()\[\]\"'-]*", stripped):
         return ""
-    while True:
-        cleaned = _EMPTY_WRAPPER_RE.sub("", stripped)
-        if cleaned == stripped:
-            break
-        stripped = cleaned
     return " ".join(stripped.split())
 
 
@@ -250,6 +335,10 @@ def search_github(
     to_date: str,
     depth: str = "default",
     token: Optional[str] = None,
+    *,
+    title_only: bool = True,
+    deadline: Optional[float] = None,
+    stopped: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Search GitHub Issues and PRs (HTTP fetch only).
 
@@ -300,10 +389,26 @@ def search_github(
         _log("No GitHub token; using the unauthenticated REST tier (low rate limit)")
     _log(f"Searching for '{core}' (raw: '{topic}', since {from_date}, count={count})")
 
-    # Build search query with date filter
-    base_q = f"{core} created:{from_date}..{to_date}"
+    # Only results whose title names the topic survive the topical floor, so
+    # search titles first: a body search fills the page with popular issues that
+    # merely mention the topic, and the floor then drops all of them. Callers
+    # pass title_only=False as a fallback when planner-expanded queries yield
+    # no title matches.
+    base_q = f"is:public {core} created:{from_date}..{to_date}"
+    if title_only:
+        base_q += " in:title"
 
     def _search(qualifier: Optional[str]) -> Optional[Dict[str, Any]]:
+        if stopped is not None and stopped():
+            fetch_failures.append("cancelled")
+            return None
+        req_timeout: float = 30.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fetch_failures.append("deadline exceeded")
+                return None
+            req_timeout = min(req_timeout, remaining)
         q = f"{base_q} {qualifier}" if qualifier else base_q
         params = {
             "q": q,
@@ -312,7 +417,7 @@ def search_github(
             "per_page": str(min(count, 100)),
         }
         url = f"{SEARCH_URL}?{urllib.parse.urlencode(params)}"
-        return _fetch_json(url, token=resolved_token, timeout=30,
+        return _fetch_json(url, token=resolved_token, timeout=req_timeout,
                            failure_out=fetch_failures)
 
     fetch_failures: List[str] = []
@@ -332,6 +437,14 @@ def search_github(
         seen_ids = set()
         failed_qualifiers: List[str] = []
         for qualifier in ("is:issue", "is:pull-request"):
+            if stopped is not None and stopped():
+                fetch_failures.append("cancelled")
+                failed_qualifiers.append(qualifier)
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                fetch_failures.append("deadline exceeded")
+                failed_qualifiers.append(qualifier)
+                break
             part = _search(qualifier)
             if part is None:
                 failed_qualifiers.append(qualifier)
@@ -355,10 +468,18 @@ def search_github(
             )
     else:
         data = _search(None)
+    stop_reason = (
+        fetch_failures[-1]
+        if fetch_failures and fetch_failures[-1] in {"cancelled", "deadline exceeded"}
+        else None
+    )
     if not data:
         envelope = {"items": [], "context": {"core": core, "from_date": from_date,
                                              "to_date": to_date, "count": count}}
-        if authed and partition_failure:
+        if stop_reason is not None:
+            envelope["stopped_reason"] = stop_reason
+            envelope["error"] = f"GitHub search timed out ({stop_reason})"
+        elif authed and partition_failure:
             envelope["error"] = partition_failure
         elif authed and fetch_failures:
             # Authenticated transport failures must not be laundered into a
@@ -386,16 +507,25 @@ def search_github(
             "count": count,
         },
     }
+    if stop_reason is not None:
+        envelope["stopped_reason"] = stop_reason
     if partition_failure:
         envelope["error"] = partition_failure
     return envelope
 
 
-def parse_github_response(response: Dict[str, Any]) -> List[Dict[str, Any]]:
+def parse_github_response(
+    response: Dict[str, Any],
+    topic: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Normalize a ``search_github`` envelope into the skill's item shape.
 
-    Pure function: no I/O, no token, no enrichment. Applies the date
-    filter using the search context and sorts by relevance.
+    Pure function: no I/O, no token, no enrichment. Drops results that are
+    not about the topic, applies the date filter using the search context and
+    sorts by relevance.
+
+    ``topic`` is the research topic the results are judged against. It
+    defaults to the subject the search ran on.
     """
     if not isinstance(response, dict):
         return []
@@ -407,12 +537,17 @@ def parse_github_response(response: Dict[str, Any]) -> List[Dict[str, Any]]:
     from_date = context.get("from_date") or ""
     to_date = context.get("to_date") or ""
     count = context.get("count") or DEPTH_LIMITS["default"]
+    floor_topic = strip_search_qualifiers(extract_core_subject(topic or "")) or core
 
     items: List[Dict[str, Any]] = []
+    off_topic = 0
     for i, item in enumerate(raw_items[:count]):
         html_url = item.get("html_url", "")
         repo = _parse_repo_from_url(html_url)
         title = item.get("title", "")
+        if not _clears_topical_floor(floor_topic, title, repo):
+            off_topic += 1
+            continue
         body_text = item.get("body") or ""
         reactions_total = item.get("reactions", {}).get("total_count", 0) if isinstance(item.get("reactions"), dict) else 0
         comment_count = item.get("comments") or 0
@@ -451,6 +586,12 @@ def parse_github_response(response: Dict[str, Any]) -> List[Dict[str, Any]]:
             },
         })
 
+    if off_topic:
+        _log(
+            f"Dropped {off_topic} of {off_topic + len(items)} results not about "
+            f"'{_truncate_diagnostic(floor_topic)}'"
+        )
+
     # Date filter
     if from_date and to_date:
         items = [
@@ -465,30 +606,21 @@ def parse_github_response(response: Dict[str, Any]) -> List[Dict[str, Any]]:
 def enrich_with_comments(
     items: List[Dict[str, Any]],
     depth: str = "default",
-    token: Optional[str] = None,
+    *,
+    deadline: Optional[float] = None,
+    stopped: Optional[Callable[[], bool]] = None,
 ) -> List[Dict[str, Any]]:
-    """Fetch top comments for top-K items by reactions and attach to metadata.
-
-    Mutates and returns ``items``. Resolves ``token`` via env/gh CLI when
-    not supplied, matching ``search_github``'s fallback chain.
-    """
+    """Fetch public comments for top items by reactions and attach to metadata."""
     if not items:
         return items
-    resolved_token = _resolve_token(token)
-    if not resolved_token:
-        _log("No GitHub token available for comment enrichment")
+    if stopped is not None and stopped():
         return items
-    return _enrich_top_items(items, depth, resolved_token)
-
-
-def _enrich_top_items(
-    items: List[Dict[str, Any]],
-    depth: str,
-    token: str,
-) -> List[Dict[str, Any]]:
-    """Fetch comments for top N items by reactions."""
-    if not items:
-        return items
+    req_timeout = 15.0
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return items
+        req_timeout = min(req_timeout, remaining)
 
     limit = ENRICH_LIMITS.get(depth, ENRICH_LIMITS["default"])
 
@@ -501,58 +633,95 @@ def _enrich_top_items(
 
     _log(f"Enriching top {len(to_enrich)} items with comments")
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    executor = ThreadPoolExecutor(max_workers=5)
+    try:
         futures = {
             executor.submit(
                 _fetch_item_comments,
                 items[idx]["url"],
-                token,
+                timeout=req_timeout,
             ): idx
             for idx in to_enrich
         }
 
-        for future in as_completed(futures):
-            idx = futures[future]
-            try:
-                comments = future.result(timeout=15)
-                items[idx]["metadata"]["top_comments"] = comments
-            except (KeyError, TypeError, OSError) as exc:
-                _log(f"Comment enrichment failed for {items[idx].get('url', '?')}: {type(exc).__name__}: {exc}")
-                items[idx]["metadata"]["top_comments"] = []
+        if deadline is None and stopped is None:
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    comments = future.result(timeout=15)
+                    items[idx]["metadata"]["top_comments"] = comments
+                except (KeyError, TypeError, OSError) as exc:
+                    _log(f"Comment enrichment failed for {items[idx].get('url', '?')}: {type(exc).__name__}: {exc}")
+                    items[idx]["metadata"]["top_comments"] = []
+        else:
+            pending = set(futures)
+            while pending:
+                if stopped is not None and stopped():
+                    break
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    step = min(0.1, left)
+                else:
+                    step = 0.1
+                done, pending = futures_wait(pending, timeout=step, return_when=FIRST_COMPLETED)
+                for future in done:
+                    idx = futures[future]
+                    try:
+                        comments = future.result(timeout=0)
+                        items[idx]["metadata"]["top_comments"] = comments
+                    except (KeyError, TypeError, OSError) as exc:
+                        _log(f"Comment enrichment failed for {items[idx].get('url', '?')}: {type(exc).__name__}: {exc}")
+                        items[idx]["metadata"]["top_comments"] = []
+            for future in pending:
+                future.cancel()
+    finally:
+        executor.shutdown(wait=(deadline is None and stopped is None), cancel_futures=True)
 
     return items
 
 
 def _fetch_item_comments(
     issue_url: str,
-    token: str,
     max_comments: int = 5,
+    timeout: float = 15,
 ) -> List[Dict[str, Any]]:
     """Fetch comments for a GitHub issue/PR.
 
     Args:
         issue_url: HTML URL like https://github.com/owner/repo/issues/123
-        token: GitHub auth token
         max_comments: Max comments to return
+        timeout: Request timeout in seconds
 
     Returns:
         List of comment dicts with score, excerpt, author.
     """
+    if max_comments <= 0:
+        return []
+
     path = issue_url.replace("https://github.com/", "")
     path = path.replace("/pull/", "/issues/")
-    api_url = f"https://api.github.com/repos/{path}/comments?per_page={max_comments}&sort=reactions&direction=desc"
+    # GitHub's per-issue comments endpoint orders by ascending ID and does not
+    # support reaction sorting, so fetch its largest page and rank locally.
+    api_url = f"https://api.github.com/repos/{path}/comments?per_page=100"
 
-    data = _fetch_json(api_url, token=token, timeout=15)
+    data = _fetch_json(api_url, timeout=timeout)
     if not data or not isinstance(data, list):
         return []
 
     comments = []
-    for c in data[:max_comments]:
+    for c in data:
+        if not isinstance(c, dict):
+            continue
+        user = c.get("user")
+        if _is_bot_user(user):
+            continue
         body = c.get("body") or ""
         excerpt = body[:300] + "..." if len(body) > 300 else body
         reactions = c.get("reactions", {})
         reaction_count = reactions.get("total_count", 0) if isinstance(reactions, dict) else 0
-        author = c.get("user", {}).get("login", "") if isinstance(c.get("user"), dict) else ""
+        author = user.get("login", "") if isinstance(user, dict) else ""
 
         comments.append({
             "score": reaction_count,
@@ -560,7 +729,28 @@ def _fetch_item_comments(
             "author": author,
         })
 
-    return comments
+    # Python's sort is stable, preserving API order for reaction-count ties.
+    comments.sort(key=lambda comment: comment["score"], reverse=True)
+    return comments[:max_comments]
+
+
+def _is_bot_user(user: Any) -> bool:
+    """Return whether a GitHub comment author is recognizably automated.
+
+    GitHub's REST payload marks bot accounts with ``user.type == "Bot"``.
+    Some compatible or partial payloads omit that field but retain the
+    conventional ``[bot]`` suffix on the login or display name. Missing user
+    metadata represents an unknown/deleted author, not evidence of automation.
+    """
+    if not isinstance(user, dict):
+        return False
+    if str(user.get("type") or "").casefold() == "bot":
+        return True
+    return any(
+        isinstance(user.get(field), str)
+        and user[field].strip().casefold().endswith("[bot]")
+        for field in ("login", "name")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -576,16 +766,13 @@ PERSON_DEPTH_LIMITS = {
 PERSON_EVENTS_PER_PAGE = 100
 
 
-def _fetch_readme_snippet(repo: str, token: str, max_chars: int = 500) -> Optional[str]:
+def _fetch_readme_snippet(repo: str, max_chars: int = 500) -> Optional[str]:
     """Fetch README content for a repo, truncated to first ~max_chars."""
     url = f"https://api.github.com/repos/{repo}/readme"
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github.raw+json",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
     req = urllib.request.Request(url, headers=headers)
     try:
         with http.open_request(req, 10) as resp:
@@ -606,11 +793,11 @@ def _fetch_readme_snippet(repo: str, token: str, max_chars: int = 500) -> Option
 
 
 def _fetch_latest_releases(
-    repo: str, token: str, count: int = 3, max_body: int = 300,
+    repo: str, count: int = 3, max_body: int = 300,
 ) -> List[Dict[str, str]]:
     """Fetch latest releases for a repo."""
     url = f"https://api.github.com/repos/{repo}/releases?per_page={count}"
-    data = _fetch_json(url, token=token, timeout=10)
+    data = _fetch_json(url, timeout=10)
     if not data or not isinstance(data, list):
         return []
     releases = []
@@ -628,7 +815,8 @@ def _fetch_top_issues(repo: str, token: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
 
     # Top feature request: issues with enhancement label, sorted by reactions
-    feat_q = urllib.parse.quote(f"repo:{repo} is:issue is:open label:enhancement")
+    issue_query = f"is:public repo:{repo} is:issue is:open"
+    feat_q = urllib.parse.quote(f"{issue_query} label:enhancement")
     feat_url = f"{SEARCH_URL}?q={feat_q}&sort=reactions&order=desc&per_page=1"
     feat_data = _fetch_json(feat_url, token=token, timeout=10)
     if feat_data and feat_data.get("items"):
@@ -641,7 +829,7 @@ def _fetch_top_issues(repo: str, token: str) -> Dict[str, Any]:
         }
     elif feat_data and feat_data.get("total_count", 0) == 0:
         # No enhancement label; fall back to top issue by reactions
-        fallback_q = urllib.parse.quote(f"repo:{repo} is:issue is:open")
+        fallback_q = urllib.parse.quote(issue_query)
         fallback_url = f"{SEARCH_URL}?q={fallback_q}&sort=reactions&order=desc&per_page=1"
         fallback_data = _fetch_json(fallback_url, token=token, timeout=10)
         if fallback_data and fallback_data.get("items"):
@@ -654,7 +842,7 @@ def _fetch_top_issues(repo: str, token: str) -> Dict[str, Any]:
             }
 
     # Top complaint: most-discussed open issue (by comments)
-    bug_q = urllib.parse.quote(f"repo:{repo} is:issue is:open")
+    bug_q = urllib.parse.quote(issue_query)
     bug_url = f"{SEARCH_URL}?q={bug_q}&sort=comments&order=desc&per_page=1"
     bug_data = _fetch_json(bug_url, token=token, timeout=10)
     if bug_data and bug_data.get("items"):
@@ -669,11 +857,21 @@ def _fetch_top_issues(repo: str, token: str) -> Dict[str, Any]:
     return result
 
 
+def _is_public_repo(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("visibility") == "public"
+        and data.get("private") is not True
+    )
+
+
 def _fetch_repo_info(repo: str, token: str) -> Optional[Dict[str, Any]]:
-    """Fetch repo metadata (stars, forks, description, language)."""
+    """Fetch metadata for a public repository."""
+    if not _REPO_SLUG.fullmatch(repo):
+        return None
     url = f"https://api.github.com/repos/{repo}"
     data = _fetch_json(url, token=token, timeout=10)
-    if not data or not isinstance(data, dict):
+    if not _is_public_repo(data):
         return None
     return {
         "stars": data.get("stargazers_count", 0),
@@ -701,7 +899,7 @@ def refetch_datum(item: schema.SourceItem | None, datum_key: str) -> dict[str, A
     (candidate-enrichment claim; the repo itself is the refetch subject and
     the item is not consulted, so it may be ``None``).
     """
-    if re.fullmatch(r"[^/\s]+/[^/\s]+", datum_key):
+    if _REPO_SLUG.fullmatch(datum_key):
         repo = datum_key
     elif datum_key != "stars":
         raise KeyError(f"Unsupported GitHub datum: {datum_key}")
@@ -709,10 +907,10 @@ def refetch_datum(item: schema.SourceItem | None, datum_key: str) -> dict[str, A
         if item is None:
             raise ValueError("Item-level star refetch requires the grounding item")
         repo = item.container or ""
-        if not re.fullmatch(r"[^/\s]+/[^/\s]+", repo):
+        if not _REPO_SLUG.fullmatch(repo):
             match = re.match(r"https?://github\.com/([^/]+/[^/#?]+)", item.url)
-            repo = match.group(1).removesuffix(".git") if match else ""
-        if not repo:
+            repo = _normalize_repo_slug(match.group(1)) if match else ""
+        if not _REPO_SLUG.fullmatch(repo):
             raise ValueError("GitHub item has no owner/repository reference")
     headers = {"Accept": "application/vnd.github+json"}
     token = _resolve_token()
@@ -722,8 +920,8 @@ def refetch_datum(item: schema.SourceItem | None, datum_key: str) -> dict[str, A
         "GET", f"https://api.github.com/repos/{repo}",
         headers=headers, timeout=10, retries=2,
     )
-    if not isinstance(data, dict) or not isinstance(data.get("stargazers_count"), int):
-        raise KeyError("GitHub star count was not returned")
+    if not _is_public_repo(data) or not isinstance(data.get("stargazers_count"), int):
+        raise KeyError("Public GitHub star count was not returned")
     fallback_url = item.url if item is not None else f"https://github.com/{repo}"
     return {
         "value": data["stargazers_count"],
@@ -746,6 +944,8 @@ def search_github_person(
     - Per-repo items for top external repos (with stars + release notes)
     - Per-repo items for own repos (with stars + README + top issues + releases)
     """
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\[bot\])?", username):
+        return []
     resolved_token = _resolve_token(token)
     if not resolved_token:
         _log("No GitHub token available for person-mode search")
@@ -755,8 +955,9 @@ def search_github_person(
     _log(f"Person-mode search for @{username} (since {from_date})")
 
     # Phase 1: PR velocity via search API
-    total_q = urllib.parse.quote(f"author:{username} type:pr created:{from_date}..{to_date}")
-    merged_q = urllib.parse.quote(f"author:{username} type:pr is:merged created:{from_date}..{to_date}")
+    author_query = f"is:public author:{username} type:pr created:{from_date}..{to_date}"
+    total_q = urllib.parse.quote(author_query)
+    merged_q = urllib.parse.quote(f"{author_query} is:merged")
 
     total_url = f"{SEARCH_URL}?q={total_q}&per_page=1"
     merged_url = f"{SEARCH_URL}?q={merged_q}&sort=reactions&order=desc&per_page=100"
@@ -785,25 +986,34 @@ def search_github_person(
         _log("No PRs found, falling back to keyword search")
         return []
 
+    open_q = urllib.parse.quote(f"{author_query} is:open")
+    open_data = _fetch_json(f"{SEARCH_URL}?q={open_q}&per_page=1", token=resolved_token, timeout=20)
+    open_count = (
+        open_data.get("total_count")
+        if isinstance(open_data, dict) and not open_data.get("incomplete_results")
+        else None
+    )
+
     # Phase 2: Group merged PRs by repo
     repo_pr_counts: Dict[str, int] = {}
     for item in merged_items:
         repo = _parse_repo_from_url(item.get("html_url", ""))
-        if repo:
+        if _REPO_SLUG.fullmatch(repo):
             repo_pr_counts[repo] = repo_pr_counts.get(repo, 0) + 1
 
     # Sort repos by PR count (most active first)
     sorted_repos = sorted(repo_pr_counts.items(), key=lambda x: x[1], reverse=True)
 
     # Phase 3: Fetch own repos
-    own_repos_url = f"https://api.github.com/users/{username}/repos?sort=stars&per_page={limits['own_repos']}&direction=desc"
+    encoded_username = urllib.parse.quote(username, safe="")
+    own_repos_url = f"https://api.github.com/users/{encoded_username}/repos?sort=stars&per_page={limits['own_repos']}&direction=desc"
     own_repos_data = _fetch_json(own_repos_url, token=resolved_token, timeout=15)
     own_repo_names = set()
     own_repos_info: List[Dict[str, Any]] = []
     if own_repos_data and isinstance(own_repos_data, list):
         for r in own_repos_data:
             full_name = r.get("full_name", "")
-            if full_name and not r.get("fork"):
+            if _REPO_SLUG.fullmatch(full_name or "") and not r.get("fork"):
                 own_repo_names.add(full_name)
                 own_repos_info.append({
                     "full_name": full_name,
@@ -823,14 +1033,16 @@ def search_github_person(
     idx = 0
 
     # Build velocity summary
-    open_prs = total_prs - merged_count
+    submitted_line = f"- {total_prs} total PRs submitted"
+    if type(open_count) is int and 0 <= open_count <= total_prs:
+        submitted_line += f", {open_count} still open"
     merge_rate = round(100 * merged_count / total_prs) if total_prs > 0 else 0
     num_repos = len(repo_pr_counts)
     velocity_text = (
         f"GitHub Person Profile: @{username}\n\n"
         f"CONTRIBUTION VELOCITY (last {dates.days_ago(from_date, to_date)} days)\n"
         f"- {merged_count} PRs merged across {num_repos} repos ({merge_rate}% merge rate)\n"
-        f"- {total_prs} total PRs submitted, {open_prs} still open\n"
+        f"{submitted_line}\n"
     )
 
     idx += 1
@@ -1023,7 +1235,7 @@ def _person_recent_pushes(
 
             repo = event.get("repo")
             full_name = repo.get("name", "") if isinstance(repo, dict) else ""
-            if not re.fullmatch(r"[^/\s]+/[^/\s]+", full_name):
+            if not _REPO_SLUG.fullmatch(full_name or ""):
                 continue
 
             previous = latest_by_repo.get(full_name)
@@ -1147,14 +1359,14 @@ def _person_recent_pushes(
 def _enrich_external_repo(repo: str, token: str) -> Dict[str, Any]:
     """Fetch star count + releases for an external repo."""
     info = _fetch_repo_info(repo, token)
-    releases = _fetch_latest_releases(repo, token, count=3)
+    releases = _fetch_latest_releases(repo, count=3)
     return {"info": info, "releases": releases}
 
 
 def _enrich_own_repo(repo: str, token: str) -> Dict[str, Any]:
     """Fetch README + releases + top issues for an own repo."""
-    readme = _fetch_readme_snippet(repo, token, max_chars=500)
-    releases = _fetch_latest_releases(repo, token, count=3)
+    readme = _fetch_readme_snippet(repo, max_chars=500)
+    releases = _fetch_latest_releases(repo, count=3)
     top_issues = _fetch_top_issues(repo, token)
     return {"readme": readme, "releases": releases, "top_issues": top_issues}
 
@@ -1205,6 +1417,9 @@ def search_github_project(
     Returns:
         List of SourceItems, one per repo.
     """
+    repos = [repo for repo in repos if _REPO_SLUG.fullmatch(repo)]
+    if not repos:
+        return []
     resolved_token = _resolve_token(token)
     if not resolved_token:
         _log("No GitHub token available for project-mode search")
@@ -1291,10 +1506,9 @@ def search_github_project(
 def _enrich_project_repo(repo: str, token: str) -> Dict[str, Any]:
     """Fetch all project data for a repo: info + README + releases + top issues."""
     info = _fetch_repo_info(repo, token)
-    readme = _fetch_readme_snippet(repo, token, max_chars=500)
-    releases = _fetch_latest_releases(repo, token, count=3)
-    top_issues = _fetch_top_issues(repo, token)
-    return {"info": info, "readme": readme, "releases": releases, "top_issues": top_issues}
+    if not info:
+        return {}
+    return {"info": info, **_enrich_own_repo(repo, token)}
 
 
 # ---------------------------------------------------------------------------
@@ -1303,6 +1517,14 @@ def _enrich_project_repo(repo: str, token: str) -> Dict[str, Any]:
 
 _REPO_URL_PATTERN = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 _SKIP_PATHS = {"topics", "search", "orgs", "settings", "features", "about", "pricing", "enterprise", "explore", "marketplace", "sponsors"}
+
+
+def _normalize_repo_slug(match: str) -> str:
+    """Strip trailing sentence punctuation and a literal case-insensitive .git suffix."""
+    slug = (match or "").rstrip(".")
+    if slug.lower().endswith(".git"):
+        slug = slug[:-4]
+    return slug.rstrip(".")
 
 
 def extract_repo_refs(candidates: List[Any]) -> List[str]:
@@ -1320,14 +1542,16 @@ def extract_repo_refs(candidates: List[Any]) -> List[str]:
             texts.append(str(evidence))
         for text in texts:
             for match in _REPO_URL_PATTERN.findall(text):
-                # Normalize: strip trailing .git, lowercase
-                repo = match.rstrip(".git").lower()
+                slug = _normalize_repo_slug(match)
+                if not _REPO_SLUG.fullmatch(slug):
+                    continue
+                repo = slug.lower()
                 owner = repo.split("/")[0]
                 if owner in _SKIP_PATHS:
                     continue
                 if repo not in seen:
                     seen.add(repo)
-                    repos.append(match)  # preserve original case
+                    repos.append(slug)  # preserve original case
     return repos
 
 
@@ -1395,7 +1619,10 @@ def apply_star_map(candidates: List[Any], star_map: Dict[str, int]) -> int:
             texts.append(str(evidence))
         combined = " ".join(texts)
         for match in _REPO_URL_PATTERN.findall(combined):
-            repo_lower = match.rstrip(".git").lower()
+            slug = _normalize_repo_slug(match)
+            if not _REPO_SLUG.fullmatch(slug):
+                continue
+            repo_lower = slug.lower()
             if repo_lower in star_map:
                 stars = star_map[repo_lower]
                 stars_str = _format_stars(stars)
@@ -1404,7 +1631,7 @@ def apply_star_map(candidates: List[Any], star_map: Dict[str, int]) -> int:
                     continue
                 if "github_stars" not in c.metadata:
                     c.metadata["github_stars"] = {}
-                c.metadata["github_stars"][match] = stars
+                c.metadata["github_stars"][slug] = stars
                 # Append to evidence if present
                 if hasattr(c, "evidence") and c.evidence and f"(live:" not in c.evidence:
                     c.evidence = c.evidence + f" (live: {stars_str} stars)"

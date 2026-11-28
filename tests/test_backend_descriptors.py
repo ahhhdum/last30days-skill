@@ -109,12 +109,12 @@ def _x_env(
         mock.patch("lib.bird_x.set_credentials", lambda *a, **k: None),
         mock.patch("lib.xurl_x.is_available", return_value=xurl_authed),
         mock.patch(
+            "lib.xurl_x.find_executable",
+            return_value="/usr/local/bin/xurl" if xurl_installed else None,
+        ),
+        mock.patch(
             "lib.backends.which",
-            lambda name: (
-                "/usr/local/bin/xurl" if (name == "xurl" and xurl_installed)
-                else "/usr/local/bin/grok" if (name == "grok" and grok_installed)
-                else None
-            ),
+            lambda name: "/usr/local/bin/grok" if name == "grok" and grok_installed else None,
         ),
         mock.patch("lib.grok_x.stored_auth_status", return_value=grok_stored),
         mock.patch(
@@ -197,7 +197,7 @@ class TestDescriptorRegistry:
         assert tuple(s.name for s in yt.backends) == ("yt-dlp", "scrapecreators")
         web = backends.get_descriptor("web")
         assert tuple(s.name for s in web.backends) == (
-            "brave", "exa", "serper", "parallel", "keyless",
+            "brave", "exa", "serper", "parallel", "keyless", "parallel-mcp",
         )
         assert web.pin_flag == "--web-backend"
 
@@ -423,13 +423,13 @@ class TestGrokExpiryStates:
         MISSING, but the prescription must be a PATH edit: installing again
         would fix nothing. This branch had no coverage, so it only ever ran
         on developer machines that happened to have grok in ~/.local/bin."""
-        res = _resolve_x({}, grok_installed=False,
-                         grok_off_path="/home/dev/.local/bin/grok")
+        off_path = Path("/home/dev/.local/bin/grok")
+        res = _resolve_x({}, grok_installed=False, grok_off_path=str(off_path))
         grok = next(f for f in res.findings if f.name == "grok")
         assert grok.status == health.MISSING
         assert "not on this process's PATH" in grok.detail
-        assert "/home/dev/.local/bin/grok" in grok.detail
-        assert "/home/dev/.local/bin" in grok.prescription
+        assert str(off_path) in grok.detail
+        assert str(off_path.parent) in grok.prescription
         assert "install" not in grok.prescription.lower()
         assert res.active_backend is None
 
@@ -526,8 +526,8 @@ class TestXurlLocalProbe:
         ctxs = _forbid_io()
         with ctxs[0], ctxs[1], ctxs[2], ctxs[3], ctxs[4], \
              mock.patch(
-                 "lib.backends.which",
-                 lambda n: "/usr/local/bin/xurl" if installed else None,
+                 "lib.xurl_x.find_executable",
+                 return_value="/usr/local/bin/xurl" if installed else None,
              ), \
              mock.patch("lib.xurl_x.stored_auth_status", return_value=stored):
             return self._spec().probe({})
@@ -543,7 +543,7 @@ class TestXurlLocalProbe:
         finding = self._finding((xurl_x.AUTH_MISSING, "no token store at ~/.xurl"))
         assert finding.status == health.MISSING
         assert "not authenticated" in finding.detail
-        assert "xurl auth oauth2 login" in finding.prescription
+        assert "xurl auth app-only <bearer-token>" in finding.prescription
 
     def test_unreadable_token_store_is_error_tier(self):
         # F10: binary resolvable but the token-store read fails -> typed
@@ -570,8 +570,7 @@ class TestXurlLocalProbe:
         stored_auth_status code path (filesystem only) is exercised."""
         store = tmp_path / ".xurl"
         store.write_text(
-            "apps:\n  app:\n    oauth2_tokens:\n      me:\n        oauth2:\n"
-            "          access_token: dummy-not-real\n",
+            "apps:\n  app:\n    bearer_token:\n      bearer: dummy-not-real\n",
             encoding="utf-8",
         )
         config = {"AUTH_TOKEN": "dummy-token", "CT0": "dummy-ct0"}
@@ -591,9 +590,7 @@ class TestXurlLocalProbe:
              ), \
              mock.patch("lib.xurl_x.token_store_path", return_value=store), \
              mock.patch("lib.backends.which", lambda n: f"/usr/local/bin/{n}"), \
-             mock.patch(
-                 "lib.xurl_x.shutil.which", lambda n: f"/usr/local/bin/{n}"
-             ), \
+             mock.patch("lib.xurl_x.find_executable", return_value="/usr/local/bin/xurl"), \
              mock.patch("lib.health.probe_dependency", _probe_dep()), \
              mock.patch("lib.bird_x.is_bird_installed", return_value=True), \
              mock.patch("lib.bird_x.set_credentials", lambda *a, **k: None), \
@@ -692,11 +689,40 @@ class TestRedditConditional:
         assert res.pinned is False
         assert "primary" not in res.conditional.lower().split("pin ignored")[0]
 
-    def test_keyless_lanes_are_sub_probe_detail(self):
+    def test_keyless_paths_are_sub_probe_detail(self):
+        # The public finding is the keyless floor (Brave and the other web
+        # rungs, Arctic /posts/ids), not the dead anonymous search.
         res = backends.resolve("reddit", {})
         public = next(f for f in res.findings if f.name == "public")
-        assert public.detail.endswith("(lanes: search, listing, arctic, shreddit)")
+        assert public.status == health.OK
+        assert public.detail.endswith(
+            "(paths: brave, ddg, startpage web search; arctic /posts/ids)"
+        )
         assert "rss" not in public.detail
+        assert "shreddit" not in public.detail
+
+    def test_cached_skips_show_in_the_public_finding_without_a_request(self):
+        from lib import reddit_health
+
+        for rung in reddit_health.WEB_RUNGS:
+            reddit_health.record(rung, reddit_health.BLOCKED, "HTTP 403")
+        with mock.patch("lib.http.get_text") as get_text, mock.patch("lib.http.get") as get:
+            res = backends.resolve("reddit", {})
+        get_text.assert_not_called()
+        get.assert_not_called()
+        public = next(f for f in res.findings if f.name == "public")
+        assert public.status == health.DEGRADED
+        assert "skipped after a refusal: brave, ddg, startpage" in public.detail
+        assert "doctor" in public.prescription
+
+    def test_one_skipped_rung_keeps_the_floor_ok(self):
+        from lib import reddit_health
+
+        reddit_health.record("brave", reddit_health.BLOCKED, "HTTP 403")
+        res = backends.resolve("reddit", {})
+        public = next(f for f in res.findings if f.name == "public")
+        assert public.status == health.OK
+        assert "brave" in public.detail.split("skipped after a refusal:")[1]
 
 
 # ---------------------------------------------------------------------------

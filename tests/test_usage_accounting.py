@@ -106,7 +106,7 @@ def test_transcription_charge_without_usd_remains_unknown(journal, tmp_path, mon
 
 
 def test_brightdata_charge_without_usd_remains_unknown(journal, monkeypatch):
-    monkeypatch.setattr(brightdata, "is_installed", lambda: True)
+    monkeypatch.setattr(brightdata.shutil, "which", lambda _: "/usr/local/bin/brightdata")
     monkeypatch.setattr(brightdata.subproc, "run_with_timeout", lambda *a, **kw: subprocess.CompletedProcess([], 0, "[]", ""))
     brightdata.run_pipeline("gd_x", {}, timeout=1, config={"BRIGHTDATA_API_KEY": "dummy-key"})
     assert usage.read_journal(journal)["cost_unknown"] == 1
@@ -125,7 +125,7 @@ def test_grok_charge_without_usd_remains_unknown(journal, tmp_path, monkeypatch)
         assert cmd[:3] == ["/dummy/grok", "-p", "topic"]
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-    monkeypatch.setattr(grok_x.subprocess, "run", run)
+    monkeypatch.setattr(grok_x.subproc, "run_with_timeout", run)
     assert grok_x._invoke("topic", 1) == {"text": "{}"}
     assert len(calls) == 2
     assert usage.read_journal(journal)["cost_unknown"] == 1
@@ -153,18 +153,21 @@ def test_authenticated_parallel_tool_charge_without_usd_remains_unknown(journal,
 
 
 def test_xurl_search_charge_without_usd_remains_unknown(journal, monkeypatch):
+    monkeypatch.setattr(xurl_x, "find_executable", lambda: "/usr/bin/xurl")
     monkeypatch.setattr(xurl_x.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, '{"data":[]}', ""))
     assert xurl_x.search_x("topic") == {"data": []}
     assert usage.read_journal(journal)["cost_unknown"] == 1
 
 
 def test_xurl_local_auth_probe_does_not_consume_budget(journal, monkeypatch):
+    monkeypatch.setattr(xurl_x, "find_executable", lambda: "/usr/bin/xurl")
     monkeypatch.setattr(xurl_x.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, "bearer: ✓", ""))
     assert xurl_x._is_available_uncached()
     assert usage.read_journal(journal)["cost_unknown"] == 0
 
 
 def test_missing_xurl_binary_has_no_charge(journal, monkeypatch):
+    monkeypatch.setattr(xurl_x, "find_executable", lambda: "/usr/bin/xurl")
     def missing(*args, **kwargs):
         raise FileNotFoundError
 

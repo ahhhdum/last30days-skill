@@ -393,7 +393,7 @@ class TestChangelogWorkflow(unittest.TestCase):
         """Every path prepare_release.py bumps must be guarded, and vice versa."""
         mod = _load_prepare_release()
         bump_set = {
-            str(path.relative_to(ROOT))
+            path.relative_to(ROOT).as_posix()
             for path in (
                 mod.PYPROJECT,
                 mod.UV_LOCK,
@@ -418,7 +418,7 @@ class TestChangelogWorkflow(unittest.TestCase):
         test waiting on the new value keeps skipping."""
         mod = _load_prepare_release()
         bump_set = {
-            str(path.relative_to(ROOT))
+            path.relative_to(ROOT).as_posix()
             for path in (
                 mod.PYPROJECT,
                 mod.UV_LOCK,

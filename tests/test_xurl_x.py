@@ -27,8 +27,19 @@ def _make_api_response(tweets=None, users=None):
 # ---------------------------------------------------------------------------
 
 
-class TestIsAvailable(unittest.TestCase):
+_XURL_EXECUTABLE = "/test tools/xurl.exe"
+
+
+class _WithXurl(unittest.TestCase):
     def setUp(self):
+        resolver = mock.patch.object(xurl_x, "find_executable", return_value=_XURL_EXECUTABLE)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+
+class TestIsAvailable(_WithXurl):
+    def setUp(self):
+        super().setUp()
         # is_available() memoizes per process; isolate every test.
         xurl_x.clear_availability_cache()
         self.addCleanup(xurl_x.clear_availability_cache)
@@ -40,12 +51,7 @@ class TestIsAvailable(unittest.TestCase):
         )
         with mock.patch("subprocess.run", return_value=completed) as run_mock:
             self.assertTrue(xurl_x.is_available())
-        call_args = run_mock.call_args[0][0]
-        # argv[0] is _xurl_bin(), which resolves through shutil.which — on
-        # Windows that is the full path to the npm-installed xurl.CMD shim,
-        # not the bare name. Assert on the basename so this holds on both.
-        self.assertRegex(call_args[0], r"(?i)(^|[\\/])xurl(\.cmd|\.exe)?$")
-        self.assertEqual(call_args[1:3], ["auth", "status"])
+        self.assertEqual(run_mock.call_args.args[0], [_XURL_EXECUTABLE, "auth", "status"])
 
     def test_returns_false_when_oauth1_only(self):
         # OAuth1 alone cannot satisfy search_x's --auth app requirement.
@@ -62,8 +68,10 @@ class TestIsAvailable(unittest.TestCase):
             self.assertFalse(xurl_x.is_available())
 
     def test_returns_false_when_not_installed(self):
-        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+        with mock.patch.object(xurl_x, "find_executable", return_value=None), \
+             mock.patch("subprocess.run") as run_mock:
             self.assertFalse(xurl_x.is_available())
+        run_mock.assert_not_called()
 
     def test_returns_false_on_permission_error(self):
         # WSL hits this when a Windows-mounted PATH entry points at an
@@ -86,6 +94,44 @@ class TestIsAvailable(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # stored_auth_status / has_stored_auth (local-only doctor-path evidence)
 # ---------------------------------------------------------------------------
+
+
+class TestWindowsExecutable(unittest.TestCase):
+    def test_prefers_native_path_executable(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            executable = Path(tmp_dir) / "xurl.EXE"
+            executable.touch()
+            with mock.patch.object(xurl_x, "_WINDOWS", True), \
+                 mock.patch.object(xurl_x.shutil, "which", return_value=str(executable)) as which:
+                self.assertEqual(xurl_x.find_executable(), str(executable))
+            which.assert_called_once_with("xurl.exe")
+
+    def test_npm_shim_locates_the_binary_for_both_subprocesses(self):
+        with tempfile.TemporaryDirectory(prefix="xurl npm ") as tmp_dir:
+            shim = Path(tmp_dir) / "xurl.CMD"
+            executable = shim.parent / "node_modules" / "@xdevplatform" / "xurl" / "binary" / "xurl.exe"
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+            shim.touch()
+            completed = [mock.Mock(returncode=0, stdout="bearer: ✓"), mock.Mock(returncode=0, stdout="{}")]
+            with mock.patch.object(xurl_x, "_WINDOWS", True), \
+                 mock.patch.object(xurl_x.shutil, "which", side_effect=lambda name: str(shim) if name == "xurl" else None), \
+                 mock.patch("subprocess.run", side_effect=completed) as run_mock:
+                self.assertTrue(xurl_x._is_available_uncached())
+                self.assertEqual(xurl_x.search_x("newborn tracker"), {})
+            self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], [str(executable)] * 2)
+
+    def test_no_subprocess_when_only_batch_shim_is_present(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            shim = Path(tmp_dir) / "xurl.CMD"
+            shim.touch()
+            with mock.patch.object(xurl_x, "_WINDOWS", True), \
+                 mock.patch.object(xurl_x.shutil, "which", return_value=str(shim)), \
+                 mock.patch("subprocess.run") as run_mock:
+                self.assertFalse(xurl_x._is_available_uncached())
+                self.assertFalse(xurl_x.has_stored_auth())
+                self.assertEqual(xurl_x.search_x("newborn tracker"), {"error": xurl_x.ERR_NOT_FOUND})
+            run_mock.assert_not_called()
 
 
 class _UnreadableStore:
@@ -121,15 +167,24 @@ class TestStoredAuth(unittest.TestCase):
         with mock.patch("lib.xurl_x.token_store_path", return_value=path or self.store):
             return xurl_x.stored_auth_status()
 
-    def test_yaml_store_with_access_token_is_ok(self):
+    def test_yaml_store_with_bearer_token_is_ok(self):
+        self.store.write_text(
+            "apps:\n  app:\n    bearer_token:\n      bearer: dummy-not-real\n",
+            encoding="utf-8",
+        )
+        status, detail = self._status()
+        self.assertEqual(xurl_x.AUTH_OK, status)
+        self.assertIn(str(self.store), detail)
+
+    def test_yaml_store_with_oauth2_only_is_missing(self):
         self.store.write_text(
             "apps:\n  app:\n    oauth2_tokens:\n      me:\n        oauth2:\n"
             "          access_token: dummy-not-real\n",
             encoding="utf-8",
         )
         status, detail = self._status()
-        self.assertEqual(xurl_x.AUTH_OK, status)
-        self.assertIn(str(self.store), detail)
+        self.assertEqual(xurl_x.AUTH_MISSING, status)
+        self.assertIn("OAuth user tokens only", detail)
 
     def test_directory_layout_auth_yml_with_token_is_ok(self):
         # Current xurl (>=1.1) stores credentials at ~/.xurl/auth.yml inside
@@ -138,8 +193,7 @@ class TestStoredAuth(unittest.TestCase):
         self.store.mkdir(exist_ok=True)
         auth_yml = self.store / "auth.yml"
         auth_yml.write_text(
-            "apps:\n  app:\n    oauth2_tokens:\n      me:\n        oauth2:\n"
-            "          access_token: dummy-not-real\n",
+            "apps:\n  app:\n    bearer_token:\n      bearer: dummy-not-real\n",
             encoding="utf-8",
         )
         status, detail = self._status()
@@ -172,7 +226,7 @@ class TestStoredAuth(unittest.TestCase):
     def test_directory_layout_unreadable_auth_yml_is_error(self):
         self.store.mkdir(exist_ok=True)
         (self.store / "auth.yml").write_text(
-            "access_token: dummy-not-real\n", encoding="utf-8"
+            "bearer_token:\n  bearer: dummy-not-real\n", encoding="utf-8"
         )
         class _BrokenFile:
             def __init__(self, path):
@@ -194,82 +248,59 @@ class TestStoredAuth(unittest.TestCase):
         self.assertIn("PermissionError", detail)
 
     def test_permission_denied_read_reports_error_not_missing(self):
-        # Regression: a store that exists but cannot be read must report the
-        # typed AUTH_ERROR, not AUTH_MISSING. stat() on a chmod-000 file still
-        # succeeds on POSIX; read_text() is what raises PermissionError.
-        import os
-
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root bypasses permission checks")
+        # The store passes stat checks but cannot be opened.
         self.store.mkdir(exist_ok=True)
         auth_yml = self.store / "auth.yml"
-        auth_yml.write_text("access_token: dummy-not-real\n", encoding="utf-8")
-        auth_yml.chmod(0)
-        try:
+        auth_yml.touch()
+        with mock.patch.object(xurl_x, "_read_token_store_text", side_effect=PermissionError("denied")) as read:
             status, detail = self._status()
-            self.assertEqual(xurl_x.AUTH_ERROR, status)
-            self.assertIn("PermissionError", detail)
-        finally:
-            auth_yml.chmod(0o600)
+        read.assert_called_once_with(auth_yml)
+        self.assertEqual(xurl_x.AUTH_ERROR, status)
+        self.assertIn("PermissionError", detail)
 
     def test_permission_denied_parent_stat_reports_error_not_missing(self):
-        # Regression: a store inside a non-searchable directory must report
-        # AUTH_ERROR, not AUTH_MISSING. stat() on the candidate inside a
-        # chmod-000 parent raises PermissionError, which must not be swallowed
-        # into "no token store" the way pathlib's is_file() would.
-        import os
-
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root bypasses permission checks")
+        # Directory lookup succeeds, but stat of the credential file is denied.
         self.store.mkdir(exist_ok=True)
-        (self.store / "auth.yml").write_text(
-            "access_token: dummy-not-real\n", encoding="utf-8"
-        )
-        self.store.chmod(0)
-        try:
+        auth_yml = self.store / "auth.yml"
+        stat = Path.stat
+
+        def denied_candidate(path, *args, **kwargs):
+            if path == auth_yml:
+                raise PermissionError("denied")
+            return stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", denied_candidate):
             status, detail = self._status()
-            self.assertEqual(xurl_x.AUTH_ERROR, status)
-            self.assertIn("PermissionError", detail)
-        finally:
-            self.store.chmod(0o700)
+        self.assertEqual(xurl_x.AUTH_ERROR, status)
+        self.assertIn("PermissionError", detail)
 
     def test_permission_denied_grandparent_stat_reports_error_not_missing(self):
-        # Regression: distinct from the parent-chmod case above, which denies
-        # traversal INTO the store (raising on the per-candidate _is_file scan).
-        # Chmod-000 on the store's own PARENT directory instead blocks stat()
-        # on the store path itself, raising during the _is_dir(base) call that
-        # builds the candidate list -- a separate except-OSError branch that
-        # the parent-chmod case never reaches.
-        import os
+        # Access to the store path is denied before candidates can be built.
+        stat = Path.stat
 
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root bypasses permission checks")
-        self.store.mkdir(exist_ok=True)
-        (self.store / "auth.yml").write_text(
-            "access_token: dummy-not-real\n", encoding="utf-8"
-        )
-        grandparent = self.store.parent
-        grandparent.chmod(0)
-        try:
+        def denied_store(path, *args, **kwargs):
+            if path == self.store:
+                raise PermissionError("denied")
+            return stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", denied_store):
             status, detail = self._status()
-            self.assertEqual(xurl_x.AUTH_ERROR, status)
-            self.assertIn("PermissionError", detail)
-        finally:
-            grandparent.chmod(0o700)
+        self.assertEqual(xurl_x.AUTH_ERROR, status)
+        self.assertIn("PermissionError", detail)
 
     def test_directory_layout_has_stored_auth_with_binary(self):
         self.store.mkdir(exist_ok=True)
         (self.store / "auth.yml").write_text(
-            "access_token: dummy-not-real\n", encoding="utf-8"
+            "bearer_token:\n  bearer: dummy-not-real\n", encoding="utf-8"
         )
         with mock.patch("lib.xurl_x.token_store_path", return_value=self.store), \
-             mock.patch("lib.xurl_x.shutil.which", return_value="/usr/local/bin/xurl"):
+             mock.patch.object(xurl_x, "find_executable", return_value=_XURL_EXECUTABLE):
             self.assertTrue(xurl_x.has_stored_auth())
 
     def test_directory_layout_no_subprocess_spawned(self):
         self.store.mkdir(exist_ok=True)
         (self.store / "auth.yml").write_text(
-            "access_token: dummy-not-real\n", encoding="utf-8"
+            "bearer_token:\n  bearer: dummy-not-real\n", encoding="utf-8"
         )
         with mock.patch(
             "subprocess.run",
@@ -295,7 +326,7 @@ class TestStoredAuth(unittest.TestCase):
         # A stale legacy flat ~/.xurl must never shadow the live auth.yml.
         self.store.mkdir(exist_ok=True)
         (self.store / "auth.yml").write_text(
-            "oauth2_tokens:\n  me:\n    oauth2:\n      access_token: live\n",
+            "bearer_token:\n  bearer: live\n",
             encoding="utf-8",
         )
         canonical = self.store / "auth.yml"
@@ -335,22 +366,22 @@ class TestStoredAuth(unittest.TestCase):
         self.assertIn("PermissionError", detail)
 
     def test_has_stored_auth_true_with_binary_and_store(self):
-        self.store.write_text("access_token: dummy-not-real\n", encoding="utf-8")
+        self.store.write_text("bearer_token: dummy-not-real\n", encoding="utf-8")
         with mock.patch("lib.xurl_x.token_store_path", return_value=self.store), \
-             mock.patch("lib.xurl_x.shutil.which", return_value="/usr/local/bin/xurl"):
+             mock.patch.object(xurl_x, "find_executable", return_value=_XURL_EXECUTABLE):
             self.assertTrue(xurl_x.has_stored_auth())
 
     def test_has_stored_auth_false_without_binary(self):
-        self.store.write_text("access_token: dummy-not-real\n", encoding="utf-8")
+        self.store.write_text("bearer_token: dummy-not-real\n", encoding="utf-8")
         with mock.patch("lib.xurl_x.token_store_path", return_value=self.store), \
-             mock.patch("lib.xurl_x.shutil.which", return_value=None):
+             mock.patch.object(xurl_x, "find_executable", return_value=None):
             self.assertFalse(xurl_x.has_stored_auth())
 
     def test_has_stored_auth_false_on_broken_store(self):
         # has_stored_auth answers availability only; the typed ERROR surface
         # lives in backends._probe_xurl (see test_backend_descriptors).
         with mock.patch("lib.xurl_x.token_store_path", return_value=_UnreadableStore()), \
-             mock.patch("lib.xurl_x.shutil.which", return_value="/usr/local/bin/xurl"):
+             mock.patch.object(xurl_x, "find_executable", return_value=_XURL_EXECUTABLE):
             self.assertFalse(xurl_x.has_stored_auth())
 
     def test_default_store_path_is_home_dot_xurl_auth_yml(self):
@@ -361,7 +392,7 @@ class TestStoredAuth(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-class TestSearchX(unittest.TestCase):
+class TestSearchX(_WithXurl):
     def test_returns_parsed_json_on_success(self):
         payload = {"data": [{"id": "1", "text": "hello world", "author_id": "u1"}]}
         completed = mock.Mock(returncode=0, stdout=json.dumps(payload))
@@ -439,7 +470,7 @@ class TestSearchX(unittest.TestCase):
         self.assertEqual(int(call_args[n_idx + 1]), xurl_x.DEPTH_CONFIG["default"])
 
 
-class TestSearchXQuerySanitization(unittest.TestCase):
+class TestSearchXQuerySanitization(_WithXurl):
     """X's v2 grammar 400s on a bare lowercase and/or and treats colon
     tokens, leading "-", parentheses and quotes as operators. The pipeline
     hands search_x the raw user topic, so search_x must sanitize it while
@@ -454,9 +485,7 @@ class TestSearchXQuerySanitization(unittest.TestCase):
             xurl_x.search_x(topic)
         self.assertEqual(run_mock.call_count, 1)
         argv = run_mock.call_args[0][0]
-        # argv[0] is _xurl_bin(): the full xurl.CMD shim path on Windows.
-        self.assertRegex(argv[0], r"(?i)(^|[\\/])xurl(\.cmd|\.exe)?$")
-        self.assertEqual(argv[1], "search")
+        self.assertEqual(argv[:2], [_XURL_EXECUTABLE, "search"])
         self.assertTrue(argv[2].endswith(self.SUFFIX), argv[2])
         return argv[2][: -len(self.SUFFIX)]
 
@@ -509,7 +538,7 @@ class TestSearchXQuerySanitization(unittest.TestCase):
         self.assertEqual(query, "word0 word1 word2 word3 word4")
 
 
-class TestSearchXCoreKeywords(unittest.TestCase):
+class TestSearchXCoreKeywords(_WithXurl):
     """X requires every keyword in a post, so a long topic matches nothing.
     search_x cuts the topic to its core keywords and searches once."""
 
@@ -552,7 +581,7 @@ class TestSearchXCoreKeywords(unittest.TestCase):
         self.assertEqual(result, {"error": xurl_x.ERR_EMPTY_QUERY})
 
 
-class TestClassifyInvalidRequest(unittest.TestCase):
+class TestClassifyInvalidRequest(_WithXurl):
     _BODY = (
         '{"errors":[{"parameters":{"query":["AI and dummy-x-bearer-secret-000"]},'
         '"message":"Ambiguous use of and as a keyword. Use a space to logically '

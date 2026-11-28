@@ -70,6 +70,7 @@ DIAGNOSE_TOP_KEYS = {
     "has_github",
     "brightdata_installed",
     "brightdata_authenticated",
+    "trustpilot_can_run",
     "x_pending_browser_auth",
     "available_sources",
     "safe",
@@ -103,18 +104,26 @@ PREFLIGHT_TOP_KEYS = {
     "network",
     "action_items",
 }
-PREFLIGHT_LOCAL_READS_KEYS = {"config_source", "project_config", "browser_cookies"}
+PREFLIGHT_LOCAL_READS_KEYS = {
+    "config_source",
+    "secret_stores",
+    "corpus_dirs",
+    "project_config",
+    "browser_cookies",
+}
 PREFLIGHT_PROJECT_CONFIG_KEYS = {"status", "trusted", "ignored_path", "ignored_keys"}
 PREFLIGHT_BROWSER_COOKIES_KEYS = {"status", "mode", "browsers", "reads_values"}
 PREFLIGHT_CREDENTIALS_KEYS = {
     "google", "openai", "xai", "openrouter", "perplexity", "scrapecreators", "github",
-    # X API bearer (X_BEARER_TOKEN): computed inside permission_preflight from
-    # config, never surfaced through diagnose.providers (whose key set above
-    # stays frozen).
-    "x_bearer",
+    # Computed inside permission_preflight from config, never surfaced through
+    # diagnose.providers (whose key set above stays frozen).
+    "x_bearer", "x_cookies", "brave", "exa", "serper", "parallel", "bluesky",
+    "truthsocial", "apify", "xquik", "brightdata", "groq", "deepline",
+    "hosted_api", "publish_password",
 }
 PREFLIGHT_NETWORK_KEYS = {
-    "available_sources", "native_search", "endpoint_overrides", "ignored_endpoint_overrides",
+    "available_sources", "hosted_mode", "native_search", "endpoint_overrides",
+    "ignored_endpoint_overrides",
 }
 
 
@@ -282,8 +291,8 @@ class DiagnoseXurlAuthWiring(unittest.TestCase):
         `Path.home` is a shared class attribute, so this patch also redirects
         any other lib module's `Path.home()` call for the duration of the
         CLI invocation (e.g. `brightdata.gate_status`). That's inert today:
-        the paired `shutil.which` patch below makes `brightdata.is_installed()`
-        return False, short-circuiting `has_credentials()` before it would
+        the paired `shutil.which` patch below keeps Bright Data unavailable,
+        short-circuiting `has_credentials()` before it would
         reach `Path.home()`. If that short-circuit is ever removed, re-check
         whether another module's home-relative lookup needs isolating too."""
         if auth_yml_content is not None:
@@ -295,17 +304,15 @@ class DiagnoseXurlAuthWiring(unittest.TestCase):
             patch_has_stored_auth=False,
             extra_patches=(
                 mock.patch("lib.xurl_x.Path.home", return_value=self.fake_home),
-                mock.patch(
-                    "lib.xurl_x.shutil.which",
-                    side_effect=lambda name: "/usr/local/bin/xurl" if name == "xurl" else None,
-                ),
+                mock.patch("lib.xurl_x.find_executable", return_value="/usr/local/bin/xurl"),
+                mock.patch("shutil.which", return_value=None),
             ),
         )
         self.assertEqual(0, rc)
         return json.loads(out)
 
     def test_new_layout_auth_yml_makes_xurl_the_reported_backend(self):
-        payload = self._diagnose_with_store("access_token: dummy-not-real\n")
+        payload = self._diagnose_with_store("bearer_token:\n  bearer: dummy-not-real\n")
         self.assertEqual("xurl", payload["x_backend"])
         self.assertIn("x", payload["available_sources"])
 
