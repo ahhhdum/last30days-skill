@@ -85,7 +85,7 @@ Read the research output carefully. Pay attention to:
 
 **ANTI-PATTERN TO AVOID**: If user asks about "clawdbot skills" and research returns ClawdBot content (self-hosted AI agent), do NOT synthesize this as "Claude Code skills" just because both involve "skills". Read what the research actually says.
 
-**FUN CONTENT (see LAW 9):** Use relevant comments or video excerpts that advance the question, subject to higher-priority host/tool requirements and user instructions. Community-pulse and creator reports can use witty reactions when they clarify the story. In a decision brief, use firsthand accounts when they add material experience or disagreement. Apply PULLED QUOTE.
+**FUN CONTENT (see LAW 9):** Use relevant comments or video excerpts that advance the question, subject to higher-priority host/tool requirements and user instructions. Community-pulse and creator reports can use witty reactions when they clarify the story. In a decision brief, use firsthand accounts when they add material experience or disagreement. Apply PULLED QUOTE. Under LAW 8, copy comment URLs verbatim on hidden-link hosts (Claude Code and Grok Bot / Cursor agent chat). On visible-URL hosts (Codex, Gemini CLI, raw CLI), use plain attribution only when governing instructions permit it.
 
 **ELI5 MODE: If REGISTER is `eli5` (including the legacy `ELI5_MODE=true` fallback), apply these writing guidelines to your ENTIRE synthesis. Otherwise skip this block completely and write normally.**
 
