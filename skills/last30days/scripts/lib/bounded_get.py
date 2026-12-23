@@ -27,7 +27,6 @@ if __package__ in (None, ""):
 
 from lib import subproc
 
-# Reserve TERM and KILL/reap time inside the caller's operation budget.
 CLEANUP_GRACE_SECONDS = 0.1
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -346,7 +345,7 @@ def get(
         transport_deadline = deadline_monotonic - 2 * CLEANUP_GRACE_SECONDS
         try:
             result = subproc.run_with_timeout(
-                [sys.executable, "-I", str(Path(__file__).resolve())],
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve())],
                 timeout=max(0, transport_deadline - time.monotonic()),
                 deadline_monotonic=transport_deadline,
                 input_text=json.dumps(payload),
