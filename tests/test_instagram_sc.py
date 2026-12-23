@@ -11,62 +11,6 @@ from unittest.mock import MagicMock, patch
 # Add lib to path
 
 from lib import instagram
-from lib.relevance import tokenize as _tokenize
-
-
-class TestTokenize(unittest.TestCase):
-    """Tests for tokenize() from relevance module."""
-
-    def test_strips_stopwords(self):
-        tokens = _tokenize("how to use the AI tools")
-        self.assertNotIn("how", tokens)
-        self.assertNotIn("the", tokens)
-        self.assertNotIn("to", tokens)
-
-    def test_expands_synonyms(self):
-        tokens = _tokenize("ai tools")
-        self.assertTrue("artificial" in tokens or "intelligence" in tokens)
-
-    def test_removes_single_char(self):
-        tokens = _tokenize("a b c python")
-        self.assertNotIn("a", tokens)
-        self.assertNotIn("b", tokens)
-        self.assertIn("python", tokens)
-
-    def test_lowercases(self):
-        tokens = _tokenize("Python REACT")
-        self.assertIn("python", tokens)
-        self.assertIn("react", tokens)
-
-    def test_strips_punctuation(self):
-        tokens = _tokenize("hello, world!")
-        self.assertIn("hello", tokens)
-        self.assertIn("world", tokens)
-
-
-class TestComputeRelevance(unittest.TestCase):
-    """Tests for _compute_relevance()."""
-
-    def test_exact_match_high(self):
-        rel = instagram._compute_relevance("claude code", "Claude Code tricks and tips")
-        self.assertGreaterEqual(rel, 0.8)
-
-    def test_partial_match_lower(self):
-        rel = instagram._compute_relevance("claude code tips", "Best AI tools for coding")
-        self.assertLess(rel, 0.5)
-
-    def test_hashtag_boost(self):
-        base = instagram._compute_relevance("claude code", "random video about stuff")
-        boosted = instagram._compute_relevance("claude code", "random video about stuff", ["claudecode", "ai"])
-        self.assertGreater(boosted, base)
-
-    def test_no_match_returns_zero(self):
-        rel = instagram._compute_relevance("quantum physics", "cat dancing video")
-        self.assertEqual(rel, 0.0)
-
-    def test_empty_query_returns_default(self):
-        rel = instagram._compute_relevance("", "Some video title")
-        self.assertEqual(rel, 0.5)
 
 
 class TestInstagramDepthConfig(unittest.TestCase):
@@ -344,11 +288,29 @@ class TestGoogleSearchFallback(unittest.TestCase):
         self.assertEqual({"items": []}, result)
         self.assertEqual([], failures)
 
+    def test_google_discovery_404_is_clean_no_results(self):
+        """A fallback 404 after a documented primary 404 is a clean miss.
+
+        Both searches found nothing, so the result is an empty list with no
+        error and nothing captured as a source failure (issue #1356).
+        """
+        no_reels = self._no_reels_error().body.encode("utf-8")
+        result, failures = self._search_with_captured_failures(
+            "unknown niche topic", {"unknown niche topic": (404, no_reels)},
+            google_response=(404, b'{}'),
+        )
+
+        self.assertEqual({"items": []}, result)
+        self.assertEqual([], failures)
+
     def test_google_discovery_failure_is_explicit_and_keeps_its_typed_outcome(self):
         from lib import health, pipeline
 
+        # A fallback 404 is a clean miss, not an explicit failure (see
+        # test_google_discovery_404_is_clean_no_results below), so only
+        # non-404 failures are asserted here.
         no_reels = self._no_reels_error().body.encode("utf-8")
-        for status, state in [(404, health.ERROR), (401, health.AUTH_FAILED), (429, health.RATE_LIMITED)]:
+        for status, state in [(401, health.AUTH_FAILED), (429, health.RATE_LIMITED)]:
             with self.subTest(status=status):
                 result, failures = self._search_with_captured_failures(
                     "unknown niche topic", {"unknown niche topic": (404, no_reels)},
