@@ -32,6 +32,9 @@ def build() -> None:
                 ":(exclude)assets", ":(exclude)agents", ":(exclude).skillignore",
                 # Empty TypeScript output with no runtime imports.
                 ":(exclude)scripts/lib/vendor/bird-search/lib/twitter-client-types.js",
+                # Fork: upstream's archive already holds 200 files, claude.ai's cap.
+                # SKILL.md does not route to this fork-only reference; checkouts keep it.
+                ":(exclude)references/restricted-shell.md",
                 ":(exclude)scripts/build-skill.sh", ":(exclude)scripts/compare.sh",
                 ":(exclude)scripts/evaluate_search_quality.py",
                 ":(exclude)scripts/reddit_canary.py", ":(exclude)scripts/verify_v3.py",
